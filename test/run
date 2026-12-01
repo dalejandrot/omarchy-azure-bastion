@@ -1,0 +1,121 @@
+#!/bin/bash
+# Backend tests against a fake az (never contacts Azure). Usage: test/run
+set -u
+HERE=$(cd "$(dirname "$0")" && pwd); ROOT=$(dirname "$HERE")
+T=$(mktemp -d); trap 'AZBASTION_NOTIFY=false bash "$ROOT/bin/azbastion" disconnect-all >/dev/null 2>&1; sleep 1; rm -rf "$T" 2>/dev/null || { sleep 1; rm -rf "$T"; }' EXIT
+mkdir -p "$T/bin" "$T/azure/cliextensions/bastion" "$T/xdg/omarchy" "$T/cfg"
+cp "$HERE/fake-az" "$T/bin/az"
+for s in omarchy-notification-send uwsm-app xdg-terminal-exec; do
+  printf '#!/bin/bash\necho "%s $*" >>"$FAKE_LOG"\n' "$s" >"$T/bin/$s"; chmod +x "$T/bin/$s"
+done
+export PATH="$T/bin:$PATH" FAKE_LOG="$T/log" AZURE_CONFIG_DIR="$T/azure" XDG_CONFIG_HOME="$T/xdg"
+export AZBASTION_CONFIG_DIR="$T/cfg" AZBASTION_STATE_DIR="$T/state" AZBASTION_CACHE_DIR="$T/cache"
+export AZBASTION_SHELL_JSON="$T/xdg/omarchy/shell.json" AZBASTION_THEME_COLORS="$T/colors.toml"
+printf 'color2 = "#112233"\ncolor4 = "#445566"\n' >"$T/colors.toml"
+jq -n --arg id "$(jq -r .id "$ROOT/manifest.json")" '{bar: {layout: {right: [{id: $id}]}}}' >"$AZBASTION_SHELL_JSON"
+printf '\xEF\xBB\xBF{"subscriptions":[{"isDefault":true,"name":"Demo Sub","id":"0000","tenantId":"t","user":{"name":"me@example.com"}}]}' >"$T/azure/azureProfile.json"
+cat >"$T/cfg/connections.json" <<'JSON'
+{ "defaults": {"bastion": "bas-hub", "bastionResourceGroup": "rg-hub"},
+  "connections": [
+    {"name": "web-01", "type": "ssh", "targetResourceId": "/subscriptions/0000/resourceGroups/rg/providers/Microsoft.Compute/virtualMachines/web-01"},
+    {"name": "db tunnel", "type": "tunnel", "targetIp": "10.0.0.5", "resourcePort": 5432, "port": 55432},
+    {"name": "broken", "type": "tunnel", "bastion": ""}
+  ] }
+JSON
+B="$ROOT/bin/azbastion"; fails=0
+ID=$(jq -r .id "$ROOT/manifest.json")
+ok() { echo "  ✔ $1"; }; ko() { echo "  ✘ $1"; fails=$((fails+1)); }
+check() { if eval "$2"; then ok "$1"; else ko "$1"; fi; }
+
+echo "auth"
+FAKE_AZ_MODE=valid $B auth-check >/dev/null
+check "valid token → valid" '[[ $(jq -r .state $T/cache/auth.json) == valid ]]'
+check "reads the user from the profile (with BOM)" '[[ $(jq -r .user $T/cache/auth.json) == me@example.com ]]'
+FAKE_AZ_MODE=expired $B auth-check >/dev/null
+check "expired refresh token → expired" '[[ $(jq -r .state $T/cache/auth.json) == expired ]]'
+check "notifies with a sign-in action (English by default)" 'grep -q "omarchy-notification-send.*Azure: session expired.*Sign in.*login" $T/log'
+n1=$(grep -c "session expired" $T/log); FAKE_AZ_MODE=expired $B auth-check >/dev/null
+check "does not repeat the notification" '[[ $(grep -c "session expired" $T/log) == $n1 ]]'
+FAKE_AZ_MODE=hang AZBASTION_AUTH_TIMEOUT=1 $B auth-check >/dev/null
+check "timeout → unknown" '[[ $(jq -r .state $T/cache/auth.json) == unknown ]]'
+FAKE_AZ_MODE=logged_out $B auth-check >/dev/null
+check "no account → logged_out" '[[ $(jq -r .state $T/cache/auth.json) == logged_out ]]'
+: >"$T/log"; FAKE_AZ_MODE=valid $B auth-check "" "contoso.onmicrosoft.com" >/dev/null
+check "per-connection tenant is passed to az" 'grep -q "get-access-token -o json --tenant contoso.onmicrosoft.com" $T/log'
+
+echo "status"
+S=$($B status)
+check "valid JSON with 3 connections" '[[ $(jq ".connections|length" <<<"$S") == 3 ]]'
+check "target derived from the resource id" '[[ $(jq -r ".connections[0].target" <<<"$S") == web-01 ]]'
+check "config problems as translatable codes" 'jq -e ".connections[2].problems == [\"missingBastion\",\"missingTarget\",\"missingResourcePort\"]" <<<"$S" >/dev/null'
+check "theme colors (green/blue)" 'jq -e ".colors == {green: \"#112233\", blue: \"#445566\"}" <<<"$S" >/dev/null'
+
+echo "connect"
+: >"$T/log"; FAKE_AZ_MODE=expired $B connect "db tunnel"; sleep 0.5
+check "expired token opens login and resumes the connection" 'grep -q "_login connect db tunnel" $T/log'
+check "no tunnel without a session" '! grep -q "bastion tunnel" $T/log'
+FAKE_AZ_MODE=valid $B connect "db tunnel"
+check "tunnel listening on 55432" 'ss -ltnH "sport = :55432" | grep -q .'
+check "status marks it active" '[[ $($B status | jq -r ".connections[1].active") == true ]]'
+FAKE_AZ_MODE=valid $B connect web-01; sleep 0.5
+check "ssh opens a terminal with the plugin app-id" 'grep -q "xdg-terminal-exec --app-id=$ID.*_ssh web-01" $T/log'
+$B disconnect "db tunnel"; sleep 0.5
+check "disconnect closes the tunnel" '! ss -ltnH "sport = :55432" | grep -q .'
+check "status marks it inactive" '[[ $($B status | jq -r ".connections[1].active") == false ]]'
+
+echo "ports chosen when connecting"
+FAKE_AZ_MODE=valid $B connect "db tunnel" --resource-port 6543 --port 56543
+check "uses the given VM port" 'grep -q "resource-port 6543 --port 56543" $T/log'
+check "status shows the real local port" '[[ $($B status | jq -r ".connections[1].localPort") == 56543 ]]'
+check "without --save the config is unchanged" '[[ $(jq -r ".connections[1].port" $T/cfg/connections.json) == 55432 ]]'
+$B disconnect "db tunnel"; sleep 0.3
+FAKE_AZ_MODE=valid $B connect "db tunnel" --resource-port 6543 --port 56544 --save
+check "--save stores both ports" 'jq -e "[.connections[1].resourcePort,.connections[1].port] == [6543,56544]" $T/cfg/connections.json >/dev/null'
+$B disconnect "db tunnel"; sleep 0.3
+check "rejects a local port < 1024" '! FAKE_AZ_MODE=valid $B connect "db tunnel" --port 80 2>/dev/null'
+check "rejects an invalid VM port" '! FAKE_AZ_MODE=valid $B connect "db tunnel" --resource-port 70000 2>/dev/null'
+
+echo "errors and icon state"
+FAKE_AZ_MODE=valid FAKE_TUNNEL=fail $B connect "db tunnel"
+check "failed start → error in status" '[[ -n $($B status | jq -r ".connections[1].error") ]]'
+check "the error includes the reason" '$B status | jq -r ".connections[1].error" | grep -q "native client"'
+FAKE_AZ_MODE=valid $B connect "db tunnel"
+check "reconnecting clears the error" '[[ -z $($B status | jq -r ".connections[1].error") ]]'
+kill "$(cat "$T/state/db_tunnel.pid")"; sleep 0.5
+check "dropped tunnel → inactive + error" '$B status | jq -e "[.connections[1].active, (.connections[1].error|test(\"unexpectedly\"))] == [false,true]" >/dev/null'
+check "notifies the drop with a reconnect action" 'grep -q "Tunnel to db tunnel dropped.*Reconnect" $T/log'
+FAKE_AZ_MODE=valid $B connect "db tunnel"; $B disconnect "db tunnel"; sleep 0.5
+check "a manual disconnect is not an error" '[[ -z $($B status | jq -r ".connections[1].error") ]]'
+
+echo "settings from shell.json"
+jq '.bar.layout.right[0] += {localPortBase: 40000, notifications: false, loginMode: "Device code", terminalCommand: "myterm -e"}' \
+  "$AZBASTION_SHELL_JSON" >"$T/s" && mv "$T/s" "$AZBASTION_SHELL_JSON"
+jq '.connections[1] |= del(.port)' "$T/cfg/connections.json" >"$T/c" && mv "$T/c" "$T/cfg/connections.json"
+check "localPortBase changes the suggested port" '[[ $($B status | jq -r ".connections[1].suggestedPort") == 40543 ]]'
+: >"$T/log"; FAKE_AZ_MODE=expired $B auth-check >/dev/null; FAKE_AZ_MODE=valid $B auth-check >/dev/null; FAKE_AZ_MODE=expired $B auth-check >/dev/null
+check "notifications: false silences notifications" '! grep -q omarchy-notification-send $T/log'
+printf '#!/bin/bash\necho "myterm $*" >>"$FAKE_LOG"\n' >"$T/bin/myterm"; chmod +x "$T/bin/myterm"
+$B login; sleep 0.5
+check "terminalCommand is used to open terminals" 'grep -q "^myterm -e .*azbastion _login" $T/log'
+check "AZBASTION_* env overrides shell.json" '[[ $(AZBASTION_PORT_BASE=30000 $B status | jq -r ".connections[1].suggestedPort") == 30543 ]]'
+
+echo "i18n"
+echo es >"$T/xdg/omarchy/language"
+jq '.bar.layout.right[0].notifications = true' "$AZBASTION_SHELL_JSON" >"$T/s" && mv "$T/s" "$AZBASTION_SHELL_JSON"
+: >"$T/log"; FAKE_AZ_MODE=valid $B auth-check >/dev/null; FAKE_AZ_MODE=expired $B auth-check >/dev/null
+check "Spanish when Omarchy's language is es" 'grep -q "Azure: sesión vencida.*Iniciar sesión" $T/log'
+echo es-MX >"$T/xdg/omarchy/language"; : >"$T/log"
+FAKE_AZ_MODE=valid $B auth-check >/dev/null; FAKE_AZ_MODE=expired $B auth-check >/dev/null
+check "regional code falls back to the base language" 'grep -q "sesión vencida" $T/log'
+check "es.json has the same keys as en.json" 'diff <(jq -S keys "$ROOT/i18n/en.json") <(jq -S keys "$ROOT/i18n/es.json") >/dev/null'
+
+echo "model.js"
+node "$HERE/model.test.js" && ok "model.test.js" || ko "model.test.js"
+echo "plugin"
+if command -v omarchy-plugin-validate >/dev/null; then
+  omarchy-plugin-validate "$ROOT" && ok "omarchy-plugin-validate" || ko "omarchy-plugin-validate"
+else
+  echo "  - omarchy-plugin-validate not available, skipped"
+fi
+
+(( fails == 0 )) && echo "OK" || { echo "$fails failures"; exit 1; }

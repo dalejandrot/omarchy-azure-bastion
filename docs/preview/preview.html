@@ -1,0 +1,210 @@
+<!doctype html>
+<!--
+  Mockup used to render the marketplace preview images with FICTIONAL data (Contoso).
+  It reproduces the plugin panel (same strings from i18n/*.json, glyphs, sizes and theme
+  colors) without exposing anyone's Azure account. Rendered by render.sh with headless Chromium.
+  Query string: ?scene=<main|ports|expired>&lang=<en|es>
+-->
+<html>
+<head>
+<meta charset="utf-8">
+<style>
+  :root {
+    --bg: #0d1117; --fg: #f0f6fc; --accent: #58a6ff; --green: #3fb950; --urgent: #ff7b72;
+    --dim: rgba(240, 246, 252, 0.62); --dimmer: rgba(240, 246, 252, 0.45);
+    --hover: rgba(88, 166, 255, 0.12); --sel: rgba(88, 166, 255, 0.18); --line: rgba(240, 246, 252, 0.14);
+  }
+  * { box-sizing: border-box; margin: 0; padding: 0; }
+  html, body { width: 1280px; height: 800px; overflow: hidden; }
+  body {
+    font-family: "JetBrainsMono Nerd Font", "JetBrainsMono NF", monospace;
+    color: var(--fg);
+    background:
+      radial-gradient(1200px 700px at 15% 85%, rgba(88, 166, 255, 0.20), transparent 60%),
+      radial-gradient(900px 600px at 90% 10%, rgba(188, 140, 255, 0.16), transparent 60%),
+      linear-gradient(160deg, #0b1220 0%, #0d1117 55%, #111a2b 100%);
+  }
+  /* ---------- bar ---------- */
+  .bar { position: absolute; top: 0; left: 0; right: 0; height: 26px; background: var(--bg);
+         display: flex; align-items: center; padding: 0 10px; font-size: 12px; }
+  .bar .ws { display: flex; gap: 12px; }
+  .bar .ws span { opacity: .5 } .bar .ws span.on { opacity: 1; color: var(--accent) }
+  .bar .clock { position: absolute; left: 50%; transform: translateX(-50%); font-weight: 700; }
+  .bar .right { margin-left: auto; display: flex; gap: 14px; align-items: center; }
+  .bar .right .i { opacity: .85 }
+  .bar .az { font-size: 13px; display: flex; gap: 4px; align-items: center; padding: 0 4px; }
+  .bar .az.active { color: var(--green) } .bar .az.error { color: var(--urgent) }
+  .bar .az b { font-size: 11px }
+  /* ---------- panel ---------- */
+  .panel { position: absolute; top: 34px; right: 22px; width: 452px; background: var(--bg);
+           border: 2px solid var(--accent); padding: 16px; }
+  .col { display: flex; flex-direction: column; gap: 12px; }
+  .hero { display: flex; align-items: center; gap: 14px; }
+  .hero .icon { font-size: 24px; } .hero .icon.active { color: var(--green) } .hero .icon.error { color: var(--urgent) }
+  .hero .t { font-size: 14px; font-weight: 700; }
+  .hero .s { font-size: 10px; font-weight: 700; letter-spacing: 1.2px; color: var(--dim); margin-top: 2px; }
+  .card { border: 1px solid var(--line); padding: 9px 10px; display: flex; align-items: center; gap: 8px; }
+  .card .grow { flex: 1; min-width: 0; }
+  .card .title { font-size: 12px; font-weight: 700; } .card .title.ok { color: var(--green) } .card .title.bad { color: var(--urgent) }
+  .card .detail { font-size: 10px; color: var(--dim); margin-top: 2px; line-height: 1.4; }
+  .btn { width: 24px; height: 24px; display: inline-flex; align-items: center; justify-content: center; font-size: 14px; }
+  .btn.bordered { border: 1px solid currentColor; }
+  .btn.green { color: var(--green) } .btn.red { color: var(--urgent) }
+  .sep { height: 1px; background: var(--line); }
+  .hdr { font-size: 10px; font-weight: 700; color: var(--dim); padding-top: 2px; }
+  .warn { font-size: 10px; color: var(--urgent); }
+  .row { padding: 9px 10px; display: flex; flex-direction: column; gap: 10px; }
+  .row.cursor { background: var(--hover); outline: 1px solid rgba(88,166,255,.55); }
+  .row.current { background: var(--sel); outline: 1px solid var(--accent); }
+  .row .line { display: flex; align-items: center; gap: 6px; }
+  .row .glyph { width: 26px; font-size: 14px; color: var(--dimmer); }
+  .row .glyph.ok { color: var(--green) } .row .glyph.bad { color: var(--urgent) }
+  .row .name { font-size: 12px; font-weight: 700; white-space: nowrap; overflow: hidden; text-overflow: ellipsis; }
+  .row .det { font-size: 10px; color: var(--dim); margin-top: 2px; white-space: nowrap; overflow: hidden; text-overflow: ellipsis; }
+  .row .det.ok { color: var(--green) } .row .det.bad { color: var(--urgent) }
+  .ports { display: flex; flex-direction: column; gap: 8px; padding-left: 32px; }
+  .ports .fields { display: flex; align-items: flex-end; gap: 12px; }
+  .field label { display: block; font-size: 11px; color: var(--dim); margin-bottom: 8px; }
+  .field .box { width: 120px; height: 28px; border: 1px solid var(--line); display: flex; align-items: center;
+                justify-content: center; font-size: 12px; background: rgba(240,246,252,.04); }
+  .field .box.focus { border-color: var(--accent); background: rgba(88,166,255,.10); }
+  .arrow { font-size: 14px; color: var(--dim); padding-bottom: 6px; }
+  .hint { font-size: 10px; color: var(--dimmer); }
+  .actions { display: flex; gap: 6px; }
+  .tools { display: flex; justify-content: center; gap: 6px; }
+  .footer { font-size: 10px; color: var(--dimmer); text-align: center; line-height: 1.4; }
+  /* ---------- notification ---------- */
+  .notif { position: absolute; top: 34px; left: 32px; width: 380px; background: var(--bg);
+           border: 2px solid var(--accent); padding: 12px 14px; display: flex; gap: 12px; }
+  .notif .g { font-size: 22px; color: var(--urgent); }
+  .notif .h { font-size: 12px; font-weight: 700; } .notif .b { font-size: 11px; color: var(--dim); margin-top: 4px; line-height: 1.45; }
+  .notif .a { margin-top: 10px; display: inline-block; border: 1px solid var(--accent); padding: 4px 10px; font-size: 11px; color: var(--accent); }
+  /* ---------- caption ---------- */
+  .caption { position: absolute; left: 48px; bottom: 44px; max-width: 700px; }
+  .caption h1 { font-size: 30px; font-weight: 800; letter-spacing: -.3px; }
+  .caption p { font-size: 13px; color: var(--dim); margin-top: 10px; line-height: 1.6; }
+  .caption .chips { display: flex; gap: 8px; margin-top: 16px; flex-wrap: wrap; }
+  .caption .chips span { font-size: 11px; border: 1px solid var(--line); padding: 4px 8px; color: var(--fg); }
+</style>
+</head>
+<body>
+<div id="app"></div>
+<script>
+// Catalogs are injected by render.sh from ../../i18n/*.json (window.CATALOGS).
+const params = new URLSearchParams(location.search)
+const scene = params.get("scene") || "main"
+const lang = params.get("lang") || "en"
+const cat = Object.assign({}, CATALOGS.en, CATALOGS[lang] || {})
+const t = (k, ...a) => { let s = cat[k]; if (s && typeof s === "object") s = s.other; s = s ?? k; a.forEach((v, i) => s = s.split("%" + (i + 1)).join(v)); return s }
+const tn = (k, n) => { const v = cat[k]; const s = typeof v === "object" ? (n === 1 ? v.one : v.other) : v; return s.split("%1").join(n) }
+const esc = s => String(s).replace(/[&<>"]/g, c => ({ "&": "&amp;", "<": "&lt;", ">": "&gt;", '"': "&quot;" }[c]))
+
+const G = { server: "", ok: "", warn: "", refresh: "", login: "", ssh: "",
+            tunnel: "", rdp: "", link: "", unlink: "", edit: "", retry: "",
+            save: "", close: "", download: "" }
+
+// Fictional data only (Contoso is Microsoft's example company).
+const user = "alex@contoso.com", sub = "Contoso Production"
+const base = [
+  { name: "web-01", type: "ssh", group: "prod", target: "web-01" },
+  { name: "postgres-prod", type: "tunnel", group: "data", target: "sql-01", rp: 5432, local: 55432 },
+  { name: "dc-01", type: "rdp", group: "identity", target: "dc-01", rp: 3389, local: 50389 },
+  { name: "grafana", type: "tunnel", group: "ops", target: "mon-01", rp: 3000 },
+]
+const scenes = {
+  main:    { state: "active", auth: "valid", active: ["postgres-prod", "dc-01"], cursor: 1 },
+  ports:   { state: "active", auth: "valid", active: ["postgres-prod"], editing: 3 },
+  expired: { state: "error", auth: "expired", active: [], failed: { "postgres-prod": "The tunnel closed unexpectedly. Connection closed by remote host" }, notif: true },
+}
+const sc = scenes[scene]
+const conns = base.map(c => ({ ...c, active: sc.active.includes(c.name), error: (sc.failed || {})[c.name] || "" }))
+if (lang === "es" && sc.failed) conns.forEach(c => { if (c.error) c.error = t("err.dropped", "Connection closed by remote host") })
+const nActive = conns.filter(c => c.active).length
+const typeLabel = ty => t("type." + ty)
+
+function rowDetail(c) {
+  if (c.error && !c.active) return "⚠ " + c.error
+  const parts = [typeLabel(c.type), c.group, c.target + (c.type !== "ssh" && c.rp ? ":" + c.rp : "")]
+  if (c.active) parts.push(t("row.activeOn", c.local))
+  return parts.join(" · ")
+}
+function actionGlyph(c) { return c.active ? G.unlink : c.error ? G.retry : c.type === "ssh" ? G.ssh : G.link }
+
+const barIcon = `<span class="az ${sc.state}">${G.server}${sc.state === "error" ? "<b>!</b>" : nActive ? `<b>${nActive}</b>` : ""}</span>`
+const authOk = sc.auth === "valid"
+const authTitle = authOk ? t("auth.validUser", user) : t("auth.expired")
+const authDetail = authOk
+  ? [sub, t("auth.tokenUntil", "14:32"), t("auth.checked", t("time.minutes", 2))].join(" · ")
+  : [sub, t("auth.checked", t("time.seconds", 8))].join(" · ") + "<br>AADSTS700082: The refresh token has expired due to inactivity."
+
+const rows = conns.map((c, i) => {
+  const cls = sc.editing === i ? "current" : sc.cursor === i ? "cursor" : ""
+  const gcls = c.error && !c.active ? "bad" : c.active ? "ok" : ""
+  const editor = sc.editing === i ? `
+    <div class="ports">
+      <div class="fields">
+        <div class="field"><label>${esc(t("ports.remote"))}</label><div class="box">${c.rp}</div></div>
+        <div class="arrow">→</div>
+        <div class="field"><label>${esc(t("ports.local"))}</label><div class="box focus">50000</div></div>
+      </div>
+      <div class="hint">${esc(t("ports.suggested"))}</div>
+      <div class="actions">
+        <span class="btn bordered green">${G.link}</span><span class="btn">${G.save}</span><span class="btn">${G.close}</span>
+      </div>
+    </div>` : ""
+  return `<div class="row ${cls}">
+    <div class="line">
+      <span class="glyph ${gcls}">${G[c.type]}</span>
+      <div class="grow" style="flex:1;min-width:0">
+        <div class="name">${esc(c.name)}</div>
+        <div class="det ${gcls}">${esc(rowDetail(c))}</div>
+      </div>
+      ${sc.editing === i ? "" : `<span class="btn ${c.active ? "green" : gcls === "bad" ? "red" : ""}">${actionGlyph(c)}</span>`}
+    </div>${editor}
+  </div>`
+}).join("")
+
+const subtitle = tn("subtitle.connections", conns.length) + (nActive ? " · " + tn("subtitle.tunnels", nActive) : "")
+
+const captions = {
+  en: { main: ["Azure Bastion for Omarchy", "SSH, port-forwarding tunnels and RDP to your Azure VMs from the bar — with az login session checks."],
+        ports: ["Pick the ports", "Choose the VM port and the local port before opening a tunnel, and save them if you like."],
+        expired: ["Know when something breaks", "Red only on real problems: an expired az session or a tunnel that dropped. One click to sign in again."] },
+  es: { main: ["Azure Bastion para Omarchy", "SSH, túneles y RDP a tus VMs de Azure desde la barra, validando la sesión de az login."],
+        ports: ["Elige los puertos", "Puerto en la VM y puerto local antes de abrir el túnel, con opción de guardarlos."],
+        expired: ["Sabes cuándo algo falla", "Rojo solo ante problemas reales: sesión de az vencida o túnel caído. Un clic para volver a entrar."] },
+}
+const cap = (captions[lang] || captions.en)[scene]
+const chips = { en: ["SSH · Entra ID / key", "Tunnels on 127.0.0.1", "RDP via FreeRDP", "Token checks", "EN · ES"],
+                es: ["SSH · Entra ID / llave", "Túneles en 127.0.0.1", "RDP con FreeRDP", "Validación del token", "EN · ES"] }[lang] || []
+
+document.getElementById("app").innerHTML = `
+  <div class="bar">
+    <div class="ws"><span class="on">1</span><span>2</span><span>3</span><span>4</span></div>
+    <div class="clock">${lang === "es" ? "lunes 09:41" : "Monday 09:41"}</div>
+    <div class="right"><span class="i"></span><span class="i"></span>${barIcon}<span class="i"></span></div>
+  </div>
+  ${sc.notif ? `<div class="notif"><div class="g">${G.server}</div><div>
+      <div class="h">${esc(t("n.sessionExpired"))}</div>
+      <div class="b">${esc(t("n.sessionExpiredBody"))}</div>
+      <span class="a">${esc(t("n.signIn"))}</span></div></div>` : ""}
+  <div class="panel"><div class="col">
+    <div class="hero"><div class="icon ${sc.state}">${G.server}</div><div>
+      <div class="t">${esc(t("panel.title"))}</div><div class="s">${esc(subtitle)}</div></div></div>
+    <div class="card">
+      <div class="grow"><div class="title ${authOk ? "ok" : "bad"}">${authOk ? G.ok : G.warn}&nbsp; ${esc(authTitle)}</div>
+        <div class="detail">${authDetail}</div></div>
+      <span class="btn">${G.refresh}</span><span class="btn ${authOk ? "" : "bordered red"}">${G.login}</span>
+    </div>
+    <div class="sep"></div>
+    <div class="hdr">${esc(t("section.connections"))}</div>
+    ${rows}
+    <div class="sep"></div>
+    <div class="tools"><span class="btn">${G.download}</span><span class="btn">${G.edit}</span><span class="btn">${G.unlink}</span></div>
+    <div class="footer">${esc(t("footer"))}</div>
+  </div></div>
+  <div class="caption"><h1>${esc(cap[0])}</h1><p>${esc(cap[1])}</p>
+    <div class="chips">${chips.map(c => `<span>${esc(c)}</span>`).join("")}</div></div>`
+</script>
+</body>
+</html>

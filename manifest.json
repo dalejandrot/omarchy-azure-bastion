@@ -1,0 +1,152 @@
+{
+  "schemaVersion": 1,
+  "id": "io.github.dalejandrot.azure-bastion",
+  "name": "Azure Bastion",
+  "version": "1.0.0",
+  "author": "dalejandrot",
+  "license": "MIT",
+  "description": "Manage Azure Bastion connections from the Omarchy bar: SSH, tunnels and RDP, with az login session checks.",
+  "kinds": [
+    "bar-widget"
+  ],
+  "activation": "on-demand",
+  "entryPoints": {
+    "barWidget": "Panel.qml"
+  },
+  "barWidget": {
+    "displayName": "Azure Bastion",
+    "description": "Bar icon and panel to open SSH sessions, port-forwarding tunnels and RDP to Azure VMs through Azure Bastion (native client). Checks the az login token and prompts to sign in again when it expires.",
+    "category": "Dev",
+    "aliases": [
+      "azure",
+      "bastion",
+      "ssh",
+      "rdp",
+      "tunnel",
+      "port-forward"
+    ],
+    "defaultSection": "right",
+    "allowMultiple": false,
+    "defaults": {
+      "configFile": "",
+      "authCheckMinutes": 10,
+      "authTimeoutSec": 25,
+      "loginMode": "Browser",
+      "askPorts": true,
+      "localPortBase": 50000,
+      "activeColor": "Green",
+      "showCount": true,
+      "notifications": true,
+      "refreshMs": 3000,
+      "terminalCommand": "",
+      "rdpClient": "",
+      "rdpArgs": "/dynamic-resolution /cert:tofu +clipboard"
+    },
+    "schema": [
+      {
+        "key": "configFile",
+        "type": "path",
+        "label": "Connections file",
+        "defaultValue": "",
+        "description": "Optional. Defaults to ~/.config/azure-bastion/connections.json."
+      },
+      {
+        "key": "authCheckMinutes",
+        "type": "integer",
+        "label": "Check the az login token every (minutes)",
+        "min": 0,
+        "max": 120,
+        "step": 1,
+        "defaultValue": 10,
+        "description": "0 checks only when the panel opens and before each connection."
+      },
+      {
+        "key": "authTimeoutSec",
+        "type": "integer",
+        "label": "Token check timeout (seconds)",
+        "min": 5,
+        "max": 120,
+        "step": 5,
+        "defaultValue": 25
+      },
+      {
+        "key": "loginMode",
+        "type": "enum",
+        "label": "Sign-in method",
+        "options": [
+          "Browser",
+          "Device code"
+        ],
+        "defaultValue": "Browser",
+        "description": "Device code is useful on machines without a default browser or with strict Conditional Access."
+      },
+      {
+        "key": "askPorts",
+        "type": "boolean",
+        "label": "Ask for VM and local ports before opening a tunnel"
+      },
+      {
+        "key": "localPortBase",
+        "type": "integer",
+        "label": "Base for automatic local ports",
+        "min": 1024,
+        "max": 64000,
+        "step": 1000,
+        "defaultValue": 50000,
+        "description": "When a connection has no local port, the first free port from base + (VM port % 1000) is used."
+      },
+      {
+        "key": "activeColor",
+        "type": "enum",
+        "label": "Icon color while a tunnel is active",
+        "options": [
+          "Green",
+          "Blue",
+          "Accent"
+        ],
+        "defaultValue": "Green",
+        "description": "Green and Blue come from the current theme (color2 / color4). Problems always use the theme's urgent color."
+      },
+      {
+        "key": "showCount",
+        "type": "boolean",
+        "label": "Show the number of active tunnels in the bar"
+      },
+      {
+        "key": "notifications",
+        "type": "boolean",
+        "label": "Desktop notifications"
+      },
+      {
+        "key": "refreshMs",
+        "type": "integer",
+        "label": "Panel refresh interval (ms)",
+        "min": 1000,
+        "max": 30000,
+        "step": 500,
+        "defaultValue": 3000
+      },
+      {
+        "key": "terminalCommand",
+        "type": "string",
+        "label": "Terminal command",
+        "defaultValue": "",
+        "description": "Optional. Prefix that runs a program in a new terminal, e.g. \"alacritty -e\" or \"kitty --\". Defaults to xdg-terminal-exec."
+      },
+      {
+        "key": "rdpClient",
+        "type": "string",
+        "label": "RDP client",
+        "defaultValue": "",
+        "description": "Optional. Defaults to xfreerdp3, then xfreerdp."
+      },
+      {
+        "key": "rdpArgs",
+        "type": "string",
+        "label": "Extra RDP client arguments",
+        "defaultValue": "/dynamic-resolution /cert:tofu +clipboard",
+        "description": "FreeRDP arguments added to every RDP connection (per-connection rdpArgs are appended)."
+      }
+    ]
+  }
+}

@@ -1,0 +1,613 @@
+#!/bin/bash
+# azbastion: backend for the "Azure Bastion" Omarchy plugin.
+#
+# Usage:
+#   azbastion status                 JSON with the Azure session, connections and active tunnels (fast, no Azure calls)
+#   azbastion auth-check [sub] [tenant]
+#                                    Check the az session (az account get-access-token) and cache the result
+#   azbastion connect <name> [--resource-port N] [--port N] [--save]
+#                                    Connect: ssh in a terminal | tunnel in the background | rdp = tunnel + RDP client.
+#                                    For tunnel/rdp the ports override the config for this session; --save stores them.
+#   azbastion disconnect <name>      Close that connection's tunnel
+#   azbastion disconnect-all         Close every tunnel
+#   azbastion login [connect <name> ...]
+#                                    Open a terminal running az login (then connect, if asked)
+#   azbastion edit                   Open the connections file in the default editor
+#   azbastion logs <name>            Follow a tunnel's log in a terminal
+#   azbastion discover               Terminal wizard that imports VMs from Azure (read-only calls)
+#
+# Settings come from this plugin's entry in ~/.config/omarchy/shell.json (falling back to the
+# manifest defaults) and can be overridden with AZBASTION_* environment variables.
+# Never stores passwords or tokens: az (MSAL) owns the session in ~/.azure.
+
+set -uo pipefail
+
+SELF=$(readlink -f "${BASH_SOURCE[0]}")
+PLUGIN_DIR=$(dirname "$(dirname "$SELF")")
+MANIFEST="$PLUGIN_DIR/manifest.json"
+I18N_DIR="$PLUGIN_DIR/i18n"
+XDG_CONFIG_HOME="${XDG_CONFIG_HOME:-$HOME/.config}"
+SHELL_JSON="${AZBASTION_SHELL_JSON:-$XDG_CONFIG_HOME/omarchy/shell.json}"
+STATE_DIR="${AZBASTION_STATE_DIR:-${XDG_RUNTIME_DIR:-/tmp/azbastion-$UID}/azure-bastion}"
+CACHE_DIR="${AZBASTION_CACHE_DIR:-${XDG_CACHE_HOME:-$HOME/.cache}/azure-bastion}"
+AUTH_CACHE="$CACHE_DIR/auth.json"
+AZ_DIR="${AZURE_CONFIG_DIR:-$HOME/.azure}"
+THEME_COLORS="${AZBASTION_THEME_COLORS:-$HOME/.local/state/omarchy/current/theme/colors.toml}"
+GLYPH=$''
+
+mkdir -p "$STATE_DIR" "$CACHE_DIR" && chmod 700 "$STATE_DIR" 2>/dev/null
+
+die() { echo "azbastion: $*" >&2; exit 1; }
+have() { command -v "$1" >/dev/null 2>&1; }
+
+# ---------------------------------------------------------------- settings
+
+PLUGIN_ID=$(jq -r '.id // empty' "$MANIFEST" 2>/dev/null)
+SETTINGS=$(jq -nc --arg id "$PLUGIN_ID" --slurpfile m "$MANIFEST" \
+  --argjson shell "$(jq -c . "$SHELL_JSON" 2>/dev/null || echo '{}')" '
+  ($m[0].barWidget.defaults // {}) + ([$shell | .. | objects | select(.id? == $id)][0] // {} | del(.id))' 2>/dev/null || echo '{}')
+
+# setting <key> <ENV_OVERRIDE> <fallback>
+setting() {
+  local env=${!2:-}
+  [[ -n $env ]] && { echo "$env"; return; }
+  local v; v=$(jq -r --arg k "$1" 'if has($k) and .[$k] != null then .[$k] | tostring else empty end' <<<"$SETTINGS" 2>/dev/null)
+  echo "${v:-$3}"
+}
+
+CONFIG=$(setting configFile AZBASTION_CONFIG "")
+[[ -z $CONFIG ]] && CONFIG="${AZBASTION_CONFIG_DIR:-$XDG_CONFIG_HOME/azure-bastion}/connections.json"
+CONFIG=${CONFIG/#\~/$HOME}
+CONFIG_DIR=$(dirname "$CONFIG")
+AUTH_TIMEOUT=$(setting authTimeoutSec AZBASTION_AUTH_TIMEOUT 25)
+LOGIN_MODE=$(setting loginMode AZBASTION_LOGIN_MODE Browser)
+PORT_BASE=$(setting localPortBase AZBASTION_PORT_BASE 50000)
+NOTIFY=$(setting notifications AZBASTION_NOTIFY true)
+TERMINAL_CMD=$(setting terminalCommand AZBASTION_TERMINAL "")
+RDP_CLIENT=$(setting rdpClient AZBASTION_RDP_CLIENT "")
+RDP_ARGS=$(setting rdpArgs AZBASTION_RDP_ARGS "/dynamic-resolution /cert:tofu +clipboard")
+[[ $PORT_BASE =~ ^[0-9]+$ ]] || PORT_BASE=50000
+[[ $AUTH_TIMEOUT =~ ^[0-9]+$ ]] || AUTH_TIMEOUT=25
+
+# ---------------------------------------------------------------- i18n (same catalogs as the panel)
+
+CATALOG=""
+load_catalog() {
+  local lang base files=()
+  lang=${AZBASTION_LANG:-$( { tr -d '[:space:]' <"$XDG_CONFIG_HOME/omarchy/language"; } 2>/dev/null)}
+  [[ $lang =~ ^[a-z]{2,3}(-[A-Za-z]{2})?$ ]] || lang=en
+  base=${lang%%-*}
+  files=("$I18N_DIR/en.json")
+  [[ $base != en && -f $I18N_DIR/$base.json ]] && files+=("$I18N_DIR/$base.json")
+  [[ $lang != "$base" && -f $I18N_DIR/$lang.json ]] && files+=("$I18N_DIR/$lang.json")
+  CATALOG=$(jq -sc 'reduce .[] as $c ({}; . + $c)' "${files[@]}" 2>/dev/null || echo '{}')
+}
+
+# t <key> [args...]: translated string with %1, %2… replaced.
+t() {
+  [[ -n $CATALOG ]] || load_catalog
+  local s i=1 a
+  s=$(jq -r --arg k "$1" '.[$k] // $k | if type == "object" then .other else . end' <<<"$CATALOG")
+  shift
+  for a in "$@"; do s=${s//%$i/$a}; i=$((i + 1)); done
+  printf '%s' "$s"
+}
+
+# ---------------------------------------------------------------- helpers
+
+notify() {
+  # notify <title> <body> [--action <label> <program> args...]
+  [[ $NOTIFY == true ]] || return 0
+  if have omarchy-notification-send; then
+    omarchy-notification-send --app-name "Azure Bastion" -g "$GLYPH" "$@" >/dev/null 2>&1 &
+  elif have notify-send; then
+    notify-send -a "Azure Bastion" "$1" "${2:-}" >/dev/null 2>&1 &
+  fi
+}
+
+# Run a command (argv, never re-parsed) in a new terminal window.
+in_terminal() {
+  local title=$1; shift
+  if [[ -n $TERMINAL_CMD ]]; then
+    local prefix; read -r -a prefix <<<"$TERMINAL_CMD"
+    setsid "${prefix[@]}" "$@" >/dev/null 2>&1 &
+  elif have xdg-terminal-exec; then
+    local launch=(); have uwsm-app && launch=(uwsm-app --)
+    setsid "${launch[@]}" xdg-terminal-exec --app-id="$PLUGIN_ID" --title="$title" -e "$@" >/dev/null 2>&1 &
+  else
+    setsid "${TERMINAL:-xterm}" -e "$@" >/dev/null 2>&1 &
+  fi
+}
+
+ensure_config() {
+  [[ -f $CONFIG ]] && return 0
+  mkdir -p "$CONFIG_DIR"
+  cat >"$CONFIG" <<'JSON'
+{
+  "defaults": {
+    "tenant": "",
+    "subscription": "",
+    "bastion": "",
+    "bastionResourceGroup": ""
+  },
+  "connections": []
+}
+JSON
+}
+
+slug() { printf '%s' "$1" | tr -c 'A-Za-z0-9._-' '_'; }
+
+# A connection's JSON with the defaults applied.
+conn_json() {
+  ensure_config
+  jq -ec --arg n "$1" '(.defaults // {}) as $d | [.connections[]? | select(.name == $n)][0] // empty | $d + .' "$CONFIG" 2>/dev/null
+}
+
+field() { jq -r --arg k "$1" '.[$k] // empty | if type == "array" then .[] else tostring end' <<<"$C"; }
+array_field() { local -n _out=$2; mapfile -t _out < <(jq -r --arg k "$1" '.[$k] // [] | if type == "array" then .[] else . end | tostring' <<<"$C"); }
+
+pidfile() { echo "$STATE_DIR/$(slug "$1").pid"; }
+portfile() { echo "$STATE_DIR/$(slug "$1").port"; }
+logfile() { echo "$STATE_DIR/$(slug "$1").log"; }
+errfile() { echo "$STATE_DIR/$(slug "$1").error"; }
+stopfile() { echo "$STATE_DIR/$(slug "$1").stopping"; }
+
+# Last connection problem of a tunnel (shown in red until reconnecting or disconnecting).
+set_error() { printf '%s\n' "$2" >"$(errfile "$1")"; }
+clear_error() { rm -f "$(errfile "$1")"; }
+log_tail() { grep -v '^\s*$' "$(logfile "$1")" 2>/dev/null | tail -n "${2:-2}" | tr '\n' ' ' | cut -c1-240; }
+
+tunnel_pid() {
+  local pf pid; pf=$(pidfile "$1")
+  [[ -f $pf ]] || return 1
+  read -r pid <"$pf" || return 1
+  if [[ $pid =~ ^[0-9]+$ ]] && kill -0 "$pid" 2>/dev/null && grep -qa bastion "/proc/$pid/cmdline" 2>/dev/null; then
+    echo "$pid"; return 0
+  fi
+  # The process is gone: unless someone asked to close it, the tunnel dropped.
+  if [[ ! -e $(stopfile "$1") ]]; then
+    set_error "$1" "$(t err.dropped "$(log_tail "$1")")"
+    notify "$(t n.dropped "$1")" "$(log_tail "$1")" --action "$(t n.reconnect)" "$SELF" connect "$1"
+  fi
+  rm -f "$pf" "$(portfile "$1")" "$(stopfile "$1")"
+  return 1
+}
+
+port_listening() { ss -ltnH "sport = :$1" 2>/dev/null | grep -q .; }
+
+free_port() {
+  local p=${1:-$PORT_BASE}
+  while port_listening "$p"; do p=$((p + 1)); done
+  echo "$p"
+}
+
+auto_port() { free_port $((PORT_BASE + $1 % 1000)); }
+
+valid_port() { [[ $1 =~ ^[0-9]{1,5}$ ]] && (( $1 >= 1 && $1 <= 65535 )); }
+
+# VM port: the configured one, or the usual one for the type.
+remote_port() {
+  local r; r=$(field resourcePort)
+  [[ -n $r ]] && { echo "$r"; return; }
+  [[ $(field type) == rdp ]] && echo 3389 || echo 22
+}
+
+# ---------------------------------------------------------------- Azure session
+
+profile_json() {
+  local f="$AZ_DIR/azureProfile.json"
+  [[ -f $f ]] || { echo '{}'; return; }
+  sed '1s/^\xEF\xBB\xBF//' "$f" | jq -c '[.subscriptions[]? | select(.isDefault)][0] // {} |
+    {user: (.user.name // ""), subscriptionName: (.name // ""), subscriptionId: (.id // ""), tenantId: (.tenantId // ""),
+     cloud: (.environmentName // "")}' 2>/dev/null || echo '{}'
+}
+
+# Read the cache; mark "stale" when the access token already expired or the check is old.
+auth_cached() {
+  local now; now=$(date +%s)
+  if [[ -f $AUTH_CACHE ]]; then
+    jq -c --argjson now "$now" '
+      . + {age: ($now - (.checkedAt // 0))}
+        | if .state == "valid" and (.expiresOn // 0) > 0 and (.expiresOn < $now) then .stale = true else .stale = (.age > 900) end' "$AUTH_CACHE" 2>/dev/null && return
+  fi
+  jq -nc '{state: "unknown", checkedAt: 0, expiresOn: 0, message: "", stale: true, age: 0}'
+}
+
+write_auth() {
+  local tmp; tmp=$(mktemp "$CACHE_DIR/.auth.XXXXXX")
+  jq -nc --arg state "$1" --argjson exp "${2:-0}" --arg msg "${3:-}" --argjson now "$(date +%s)" \
+    --argjson profile "$(profile_json)" \
+    '$profile + {state: $state, expiresOn: $exp, message: $msg, checkedAt: $now}' >"$tmp" && mv -f "$tmp" "$AUTH_CACHE"
+}
+
+# auth_check [subscription] [tenant]: "valid" exits 0. A refresh token that expired or was revoked
+# (AADSTS*, "run az login", Conditional Access sign-in frequency…) becomes "expired".
+auth_check() {
+  local sub=${1:-} tenant=${2:-} prev state msg out err rc exp
+  have az || { write_auth "no_cli" 0 "$(t auth.noCli)"; return 1; }
+  prev=$(jq -r '.state // ""' "$AUTH_CACHE" 2>/dev/null)
+  err=$(mktemp)
+  local args=(account get-access-token -o json)
+  if [[ -n $sub ]]; then args+=(--subscription "$sub")
+  elif [[ -n $tenant ]]; then args+=(--tenant "$tenant"); fi
+  out=$(timeout "$AUTH_TIMEOUT" az "${args[@]}" 2>"$err"); rc=$?
+  msg=$(grep -v '^\s*$' "$err" | head -n 3 | tr '\n' ' ' | cut -c1-300)
+  rm -f "$err"
+
+  if (( rc == 0 )); then
+    exp=$(jq -r '.expires_on // empty' <<<"$out" 2>/dev/null)
+    if [[ -z $exp ]]; then
+      exp=$(date -d "$(jq -r '.expiresOn // empty' <<<"$out")" +%s 2>/dev/null || echo 0)
+    fi
+    state="valid"; msg=""
+  elif (( rc == 124 )); then
+    state="unknown"; exp=0; msg=$(t n.timeout "$AUTH_TIMEOUT")
+  elif grep -qiE "az login|AADSTS|expired|interaction.?required|refresh token|re-?authenticate|InvalidAuthenticationToken|No subscription found|not logged in" <<<"$msg"; then
+    if [[ ! -s "$AZ_DIR/azureProfile.json" ]] || grep -qiE "Please run 'az login' to setup account" <<<"$msg"; then
+      state="logged_out"
+    else
+      state="expired"
+    fi
+    exp=0
+  else
+    state="unknown"; exp=0
+  fi
+
+  write_auth "$state" "${exp:-0}" "$msg"
+
+  if [[ $state == expired || $state == logged_out ]] && [[ $prev != "$state" ]]; then
+    notify "$(t n.sessionExpired)" "$(t n.sessionExpiredBody)" --action "$(t n.signIn)" "$SELF" login
+  fi
+  [[ $state == valid ]]
+}
+
+login_cmd() {
+  # Runs INSIDE a terminal. Optional: "connect <name> [opts]" to resume afterwards.
+  local tenant args=(login)
+  ensure_config
+  tenant=$(jq -r '.defaults.tenant // empty' "$CONFIG" 2>/dev/null)
+  if [[ ${1:-} == connect && -n ${2:-} ]]; then
+    local ct; C=$(conn_json "$2") && ct=$(field tenant) && [[ -n $ct ]] && tenant=$ct
+  fi
+  [[ -n $tenant ]] && args+=(--tenant "$tenant")
+  [[ $LOGIN_MODE == "Device code" || $LOGIN_MODE == device-code ]] && args+=(--use-device-code)
+  echo "→ az ${args[*]}"
+  if az "${args[@]}" >/dev/null; then
+    auth_check || true
+    echo "$(t cli.loginOk)"
+    if [[ ${1:-} == connect && -n ${2:-} ]]; then
+      "$SELF" connect "${@:2}"
+    fi
+    sleep 1
+  else
+    write_auth "expired" 0 "$(t n.loginFailed)"
+    echo "$(t cli.loginFail)"; read -rp "$(t cli.pressEnter)" _
+    return 1
+  fi
+}
+
+# ---------------------------------------------------------------- connections
+
+build_base_args() {
+  # Fill BASE (global array) with the common az network bastion arguments.
+  local bastion rg sub rid ip
+  bastion=$(field bastion); rg=$(field bastionResourceGroup); [[ -z $rg ]] && rg=$(field resourceGroup)
+  sub=$(field subscription); rid=$(field targetResourceId); ip=$(field targetIp)
+  [[ -n $bastion ]] || die "the connection does not define 'bastion'"
+  [[ -n $rg ]] || die "the connection does not define 'bastionResourceGroup'"
+  BASE=(--name "$bastion" --resource-group "$rg")
+  [[ -n $sub ]] && BASE+=(--subscription "$sub")
+  if [[ -n $rid ]]; then BASE+=(--target-resource-id "$rid")
+  elif [[ -n $ip ]]; then BASE+=(--target-ip-address "$ip")
+  else die "the connection defines neither 'targetResourceId' nor 'targetIp'"; fi
+}
+
+ssh_cmd() {
+  # Runs INSIDE a terminal.
+  local name=$1 auth user key sub tenant
+  C=$(conn_json "$name") || die "connection not found: $name"
+  sub=$(field subscription); tenant=$(field tenant)
+  echo "$(t cli.checking)"
+  if ! auth_check "$sub" "$tenant"; then
+    echo "$(t cli.expiredLogin)"
+    login_cmd || true
+    C=$(conn_json "$name")
+    auth_check "$sub" "$tenant" || { read -rp "$(t cli.noSession)" _; exit 1; }
+  fi
+  build_base_args
+  auth=$(field auth); auth=${auth:-AAD}
+  user=$(field username); key=$(field sshKey)
+  local args=(network bastion ssh "${BASE[@]}" --auth-type "$auth")
+  [[ -n $user && $auth != AAD ]] && args+=(--username "$user")
+  [[ -n $key ]] && args+=(--ssh-key "${key/#\~/$HOME}")
+  local extra; array_field sshArgs extra
+  (( ${#extra[@]} )) && args+=(-- "${extra[@]}")
+  echo "→ az ${args[*]}"
+  az "${args[@]}"
+  local rc=$?
+  (( rc != 0 )) && read -rp "$(t cli.sessionEnded "$rc")" _
+  exit "$rc"
+}
+
+start_tunnel() {
+  # start_tunnel <name> → leaves the tunnel listening and records pid/port. Prints the port.
+  local name=$1 rport lport log pid i
+  build_base_args
+  rport=$(remote_port)
+  lport=$(field port)
+  if [[ -z $lport ]]; then lport=$(auto_port "$rport")
+  elif port_listening "$lport"; then die "local port $lport is already in use"; fi
+  log=$(logfile "$name")
+  : >"$log"
+  setsid az network bastion tunnel "${BASE[@]}" --resource-port "$rport" --port "$lport" >"$log" 2>&1 </dev/null &
+  pid=$!
+  # The pid is recorded only once the tunnel listens, so a failed start is
+  # never mistaken for a tunnel that dropped.
+  for ((i = 0; i < 60; i++)); do
+    if port_listening "$lport"; then
+      echo "$pid" >"$(pidfile "$name")"; echo "$lport" >"$(portfile "$name")"
+      echo "$lport"; return 0
+    fi
+    kill -0 "$pid" 2>/dev/null || break
+    sleep 0.5
+  done
+  kill -TERM -- "-$pid" 2>/dev/null
+  return 1
+}
+
+# Store resourcePort/port on the connection in the connections file.
+save_ports() {
+  local name=$1 rport=$2 lport=$3 tmp
+  tmp=$(mktemp "$CONFIG_DIR/.cfg.XXXXXX")
+  jq --arg n "$name" --arg r "$rport" --arg l "$lport" '
+    .connections |= map(if .name == $n then
+      (if $r != "" then .resourcePort = ($r | tonumber) else . end)
+      | (if $l != "" then .port = ($l | tonumber) else . end)
+    else . end)' "$CONFIG" >"$tmp" && mv -f "$tmp" "$CONFIG" || { rm -f "$tmp"; return 1; }
+}
+
+connect() {
+  local name=$1 type sub tenant port rport_in="" lport_in="" save=0
+  shift
+  while (( $# )); do
+    case $1 in
+      --resource-port) rport_in=${2:-}; shift 2 ;;
+      --resource-port=*) rport_in=${1#*=}; shift ;;
+      --port) lport_in=${2:-}; shift 2 ;;
+      --port=*) lport_in=${1#*=}; shift ;;
+      --save) save=1; shift ;;
+      *) die "unknown option: $1" ;;
+    esac
+  done
+  C=$(conn_json "$name") || die "connection not found: $name"
+  type=$(field type); type=${type:-ssh}; sub=$(field subscription); tenant=$(field tenant)
+
+  if [[ $type == ssh ]]; then
+    in_terminal "$(t term.ssh "$name")" "$SELF" _ssh "$name"
+    return 0
+  fi
+
+  # Ports chosen when connecting override the configured ones.
+  if [[ -n $rport_in ]]; then
+    valid_port "$rport_in" || { notify "$(t n.badRemote)" "$(t n.badRemoteBody "$rport_in")"; die "invalid VM port: $rport_in"; }
+    C=$(jq -c --argjson p "$rport_in" '.resourcePort = $p' <<<"$C")
+  fi
+  if [[ -n $lport_in ]]; then
+    valid_port "$lport_in" && (( lport_in >= 1024 )) \
+      || { notify "$(t n.badLocal)" "$(t n.badLocalBody "$lport_in")"; die "invalid local port: $lport_in"; }
+    C=$(jq -c --argjson p "$lport_in" '.port = $p' <<<"$C")
+  fi
+  (( save )) && save_ports "$name" "$rport_in" "$lport_in"
+
+  if tunnel_pid "$name" >/dev/null; then
+    notify "$(t n.alreadyConnected "$name")" "$(t n.tunnelActiveAt "$(cat "$(portfile "$name")")")"
+    return 0
+  fi
+
+  local want; want=$(field port)
+  if [[ -n $want ]] && port_listening "$want"; then
+    notify "$(t n.portBusy "$want")" "$(t n.portBusyBody "$name")"
+    die "local port $want is already in use"
+  fi
+
+  # Check the token before opening the tunnel; if it expired, ask to sign in and resume with the same ports.
+  if ! auth_check "$sub" "$tenant"; then
+    local st; st=$(jq -r '.state' "$AUTH_CACHE" 2>/dev/null)
+    if [[ $st == expired || $st == logged_out ]]; then
+      local again=(); [[ -n $rport_in ]] && again+=(--resource-port "$rport_in"); [[ -n $lport_in ]] && again+=(--port "$lport_in")
+      in_terminal "$(t term.login)" "$SELF" _login connect "$name" "${again[@]}"
+    else
+      notify "$(t n.authFailed)" "$(jq -r '.message' "$AUTH_CACHE" 2>/dev/null)"
+    fi
+    return 1
+  fi
+
+  clear_error "$name"; rm -f "$(stopfile "$name")"
+  if ! port=$(start_tunnel "$name"); then
+    set_error "$name" "$(t err.tunnelOpen "$(log_tail "$name" 3)")"
+    notify "$(t n.tunnelFailed "$name")" "$(log_tail "$name" 3)" --action "$(t n.viewLog)" "$SELF" logs "$name"
+    return 1
+  fi
+
+  case $type in
+    rdp)
+      local client user extra close common
+      client=${RDP_CLIENT:-$(command -v xfreerdp3 || command -v xfreerdp || true)}
+      user=$(field username); array_field rdpArgs extra
+      close=$(jq -r 'if has("closeOnExit") then .closeOnExit else true end' <<<"$C")
+      if [[ -n $client ]] && have "$client"; then
+        read -r -a common <<<"$RDP_ARGS"
+        local args=("/v:127.0.0.1:$port" "${common[@]}")
+        [[ -n $user ]] && args+=("/u:$user")
+        args+=("${extra[@]}")
+        setsid "$client" "${args[@]}" >/dev/null 2>&1 &
+        if [[ $close == true ]]; then
+          local cpid=$!
+          ( while kill -0 "$cpid" 2>/dev/null; do sleep 2; done; "$SELF" disconnect "$name" ) >/dev/null 2>&1 &
+          disown
+        fi
+      fi
+      notify "$(t n.rdpConnected "$name")" "$(t n.rdpBody "$port")"
+      ;;
+    *)
+      local open; open=$(field open)
+      if [[ -n $open ]]; then
+        setsid bash -c "${open//\{port\}/$port}" >/dev/null 2>&1 &
+      fi
+      notify "$(t n.tunnelUp "$name")" "$(t n.tunnelUpBody "$port" "$(remote_port)")"
+      ;;
+  esac
+}
+
+disconnect() {
+  local name=$1 pid
+  clear_error "$name"
+  if pid=$(tunnel_pid "$name"); then
+    touch "$(stopfile "$name")"
+    kill -TERM -- "-$pid" 2>/dev/null || kill -TERM "$pid" 2>/dev/null
+    rm -f "$(pidfile "$name")" "$(portfile "$name")" "$(stopfile "$name")"
+    notify "$(t n.disconnected "$name")" ""
+  fi
+}
+
+disconnect_all() {
+  local f n pid
+  for f in "$STATE_DIR"/*.pid; do
+    [[ -e $f ]] || continue
+    n=$(basename "$f" .pid)
+    read -r pid <"$f"
+    touch "$STATE_DIR/$n.stopping"
+    [[ $pid =~ ^[0-9]+$ ]] && grep -qa bastion "/proc/$pid/cmdline" 2>/dev/null && kill -TERM -- "-$pid" 2>/dev/null
+    rm -f "$f" "$STATE_DIR/$n.port" "$STATE_DIR/$n.stopping"
+  done
+  rm -f "$STATE_DIR"/*.error
+  notify "$(t n.allClosed)" ""
+}
+
+# Green (color2) and blue (color4) from the current Omarchy theme.
+theme_colors() {
+  local g="" b=""
+  if [[ -f $THEME_COLORS ]]; then
+    g=$(sed -nE 's/^color2[[:space:]]*=[[:space:]]*"(#[0-9A-Fa-f]{6})".*/\1/p' "$THEME_COLORS" | head -n1)
+    b=$(sed -nE 's/^color4[[:space:]]*=[[:space:]]*"(#[0-9A-Fa-f]{6})".*/\1/p' "$THEME_COLORS" | head -n1)
+  fi
+  jq -nc --arg g "${g:-#3fb950}" --arg b "${b:-#58a6ff}" '{green: $g, blue: $b}'
+}
+
+status() {
+  ensure_config
+  local conns='[]' err="" names name pid port suggested cerr
+  if ! jq -e '(.connections // []) | type == "array"' "$CONFIG" >/dev/null 2>&1; then
+    err="badConfig"
+  else
+    mapfile -t names < <(jq -r '.connections[]?.name // empty' "$CONFIG")
+    local items=()
+    for name in "${names[@]}"; do
+      C=$(conn_json "$name")
+      pid=$(tunnel_pid "$name" || true); port=""; suggested=""
+      if [[ -n $pid ]]; then
+        port=$(cat "$(portfile "$name")" 2>/dev/null)
+      elif [[ $(field type) == tunnel || $(field type) == rdp ]]; then
+        # Local port that would be used: the configured one or the first free one from base + (VM port % 1000).
+        suggested=$(field port)
+        if [[ -z $suggested ]]; then
+          local rp; rp=$(remote_port)
+          [[ $rp =~ ^[0-9]+$ ]] && suggested=$(auto_port "$rp")
+        fi
+      fi
+      cerr=""; [[ -z $pid && -f $(errfile "$name") ]] && cerr=$(head -c 400 "$(errfile "$name")")
+      items+=("$(jq -c --arg pid "$pid" --arg port "$port" --arg sug "$suggested" --arg cerr "$cerr" '
+        {
+          name, type: (.type // "ssh"), group: (.group // ""), description: (.description // ""),
+          bastion: (.bastion // ""),
+          target: ((.targetResourceId // "" | split("/") | last) // "" | if . == "" then null else . end) // (.targetIp // ""),
+          resourcePort: (.resourcePort // (if (.type // "ssh") == "rdp" then 3389 elif (.type // "ssh") == "ssh" then 22 else null end)),
+          localPort: (if $port != "" then ($port | tonumber) else (.port // null) end),
+          suggestedPort: (if $sug != "" then ($sug | tonumber) else null end),
+          error: $cerr,
+          active: ($pid != ""), pid: (if $pid != "" then ($pid | tonumber) else null end),
+          problems: ([
+            (if (.bastion // "") == "" then "missingBastion" else empty end),
+            (if ((.bastionResourceGroup // .resourceGroup) // "") == "" then "missingResourceGroup" else empty end),
+            (if ((.targetResourceId // .targetIp) // "") == "" then "missingTarget" else empty end),
+            (if ((.type // "ssh") == "tunnel") and ((.resourcePort // "") == "") then "missingResourcePort" else empty end)
+          ])
+        }' <<<"$C")")
+    done
+    (( ${#items[@]} )) && conns=$(printf '%s\n' "${items[@]}" | jq -sc .)
+  fi
+  local rdp=${RDP_CLIENT:-$(command -v xfreerdp3 || command -v xfreerdp || true)}
+  [[ -n $rdp ]] && ! have "$rdp" && rdp=""
+  jq -nc --argjson conns "$conns" --argjson auth "$(auth_cached)" --arg err "$err" --arg cfg "$CONFIG" \
+    --argjson az "$(have az && echo true || echo false)" \
+    --argjson ext "$([[ -d $AZ_DIR/cliextensions/bastion ]] && echo true || echo false)" \
+    --arg rdp "$rdp" \
+    --argjson colors "$(theme_colors)" \
+    '{az: $az, bastionExtension: $ext, rdpClient: $rdp, configPath: $cfg, configError: $err, auth: $auth, colors: $colors, connections: $conns}'
+}
+
+discover() {
+  # Runs INSIDE a terminal: read-only Azure calls (list) + writes to the connections file.
+  have gum || die "gum is required"
+  ensure_config
+  auth_check || login_cmd || exit 1
+  local sub bastions b bname brg vms sel type
+  sub=$(gum input --placeholder "$(t import.subscription)" --value "$(jq -r '.defaults.subscription // empty' "$CONFIG")")
+  local subarg=(); [[ -n $sub ]] && subarg=(--subscription "$sub")
+  echo "$(t import.searchBastions)"
+  bastions=$(az network bastion list "${subarg[@]}" -o json) || { read -rp "$(t import.error)" _; exit 1; }
+  b=$(jq -r '.[] | "\(.name)\t\(.resourceGroup)\t\(.sku.name)"' <<<"$bastions" | gum choose --header "$(t import.pickBastion)") || exit 0
+  IFS=$'\t' read -r bname brg _ <<<"$b"
+  echo "$(t import.searchVms)"
+  vms=$(az vm list "${subarg[@]}" -o json) || { read -rp "$(t import.error)" _; exit 1; }
+  sel=$(jq -r '.[] | "\(.name)\t\(.storageProfile.osDisk.osType)\t\(.id)"' <<<"$vms" | gum choose --no-limit --header "$(t import.pickVms)") || exit 0
+  [[ -n $sel ]] || exit 0
+  local vname os vid user tmp
+  while IFS=$'\t' read -r vname os vid; do
+    [[ $os == Windows ]] && type=rdp || type=ssh
+    type=$(gum choose --header "$(t import.type "$vname")" --selected "$type" ssh rdp tunnel)
+    local extra='{}'
+    case $type in
+      ssh)
+        local auth; auth=$(gum choose --header "$(t import.auth "$vname")" AAD ssh-key password)
+        extra=$(jq -nc --arg a "$auth" '{auth: $a}')
+        if [[ $auth != AAD ]]; then
+          user=$(gum input --placeholder "$(t import.user)"); extra=$(jq -c --arg u "$user" '. + {username: $u}' <<<"$extra")
+          [[ $auth == ssh-key ]] && extra=$(jq -c --arg k "$(gum input --value "~/.ssh/id_ed25519" --placeholder "$(t import.key)")" '. + {sshKey: $k}' <<<"$extra")
+        fi ;;
+      rdp) user=$(gum input --placeholder "$(t import.rdpUser)"); extra=$(jq -nc --arg u "$user" 'if $u == "" then {} else {username: $u} end') ;;
+      tunnel)
+        local vp; vp=$(gum input --placeholder "$(t import.vmPort)")
+        valid_port "$vp" && extra=$(jq -nc --argjson p "$vp" '{resourcePort: $p}') ;;
+    esac
+    tmp=$(mktemp "$CONFIG_DIR/.cfg.XXXXXX")
+    jq --arg n "$vname" --arg t "$type" --arg b "$bname" --arg rg "$brg" --arg id "$vid" --arg s "$sub" --argjson x "$extra" '
+      .connections = ([.connections[]? | select(.name != $n)] + [
+        {name: $n, type: $t, bastion: $b, bastionResourceGroup: $rg, targetResourceId: $id}
+        + (if $s != "" then {subscription: $s} else {} end) + $x])' "$CONFIG" >"$tmp" && mv -f "$tmp" "$CONFIG"
+    echo "$(t import.added "$vname" "$type")"
+  done <<<"$sel"
+  sleep 1
+}
+
+cmd=${1:-status}; shift || true
+case $cmd in
+  status) status ;;
+  auth-check) auth_check "${1:-}" "${2:-}"; jq -c . "$AUTH_CACHE" ;;
+  auth) auth_cached ;;
+  connect) [[ -n ${1:-} ]] || die "usage: azbastion connect <name> [--resource-port N] [--port N] [--save]"; connect "$@" ;;
+  disconnect) [[ -n ${1:-} ]] || die "usage: azbastion disconnect <name>"; disconnect "$1" ;;
+  disconnect-all) disconnect_all ;;
+  login) in_terminal "$(t term.login)" "$SELF" _login "$@" ;;
+  edit)
+    ensure_config
+    if have omarchy-launch-editor; then omarchy-launch-editor "$CONFIG"
+    else in_terminal "connections.json" "${EDITOR:-nvim}" "$CONFIG"; fi ;;
+  logs) [[ -n ${1:-} ]] || die "usage: azbastion logs <name>"; in_terminal "$(t term.log "$1")" tail -n 200 -f "$(logfile "$1")" ;;
+  discover) in_terminal "$(t term.import)" "$SELF" _discover ;;
+  _login) login_cmd "$@" ;;
+  _ssh) ssh_cmd "$1" ;;
+  _discover) discover ;;
+  -h | --help | help) sed -n '2,21p' "$SELF" | sed 's/^# \{0,1\}//' ;;
+  *) die "unknown command: $cmd (see --help)" ;;
+esac
