@@ -4,6 +4,7 @@ import Quickshell
 import Quickshell.Io
 import qs.Ui
 import qs.Commons
+import qs.Commons as Commons
 import "Model.js" as Model
 
 // Azure Bastion: bar icon + panel with the user's connections.
@@ -32,8 +33,8 @@ Panel {
   readonly property bool sessionBad: Model.sessionBad(auth)
   readonly property string barState: Model.barState(snap)
   // Active color (theme color2/color4/accent, per settings); problems always use the theme's urgent color.
-  readonly property color okColor: Model.activeColor(snap, setting("activeColor", "Green")) || Color.accent
-  readonly property color errorColor: Color.urgent
+  readonly property color okColor: Model.activeColor(snap, setting("activeColor", "Green")) || Commons.Color.accent
+  readonly property color errorColor: Commons.Color.urgent
   property bool checkingAuth: false
 
   // Port editor (tunnel/RDP): open row and chosen values.
@@ -379,7 +380,7 @@ Panel {
               hasCursor: root.cursorActive && root.selectedIndex === index
               current: editing
               foreground: root.bar.foreground
-              fill: Style.hoverFillFor(root.bar.foreground, Color.accent)
+              fill: Style.hoverFillFor(root.bar.foreground, Commons.Color.accent)
 
               MouseArea {
                 anchors.fill: parent
